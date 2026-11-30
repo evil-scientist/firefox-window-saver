@@ -11,6 +11,8 @@ Firefox updates never touch (default ~/tools/firefox-window-saver/saves, overrid
   ffwin show  [SNAPSHOT]
   ffwin restore [SNAPSHOT] [--window N | --all] [--mode urls|session]
   ffwin save --from FILE           read another session file, e.g. previous.jsonlz4
+  ffwin delete [SNAPSHOT ...] [-y] delete snapshots (numbers, ranges like 2-5, or names)
+  ffwin compare                    compare saved copies of each window; keep only the latest
 
 SNAPSHOT is a file name (or unique part of it), a number from `ffwin list`, or "latest".
 Without options the commands ask what to do. Standard library only.
@@ -238,13 +240,16 @@ def choose_windows(wins, window_arg, all_flag, verb):
 
 
 def parse_numbers(s, n):
+    """'1,3 5-7' -> zero-based indexes [0, 2, 4, 5, 6]."""
     out = []
     for part in re.split(r"[,\s]+", s.strip()):
         if not part:
             continue
-        if not part.isdigit() or not 1 <= int(part) <= n:
-            sys.exit(f"Bad window number '{part}' (valid: 1-{n})")
-        out.append(int(part) - 1)
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        lo, hi = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
+        if not m or not 1 <= lo <= hi <= n:
+            sys.exit(f"Bad number '{part}' (valid: 1-{n})")
+        out += [i - 1 for i in range(lo, hi + 1) if i - 1 not in out]
     return out
 
 
@@ -256,6 +261,13 @@ def snapshots():
 def load_snapshot(path):
     with open(path) as f:
         return json.load(f)
+
+
+def write_snapshot(path, snap):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snap, f)
+    os.replace(tmp, path)  # atomic: never leaves a half-written snapshot
 
 
 def resolve_snapshot(ref):
@@ -308,11 +320,8 @@ def cmd_save(args):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:40] or "snapshot"
     os.makedirs(SAVE_DIR, exist_ok=True)
     path = os.path.join(SAVE_DIR, f"{now:%Y-%m-%d_%H%M%S}_{slug}.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"version": 1, "saved": now.isoformat(timespec="seconds"), "name": name,
-                   "source": os.path.basename(src), "windows": chosen}, f)
-    os.replace(tmp, path)  # atomic: never leaves a half-written snapshot
+    write_snapshot(path, {"version": 1, "saved": now.isoformat(timespec="seconds"), "name": name,
+                          "source": os.path.basename(src), "windows": chosen})
     ntabs = sum(len(w["tabs"]) for w in chosen)
     ngroups = sum(len(w.get("groups", [])) for w in chosen)
     print(f"Saved {len(chosen)} window(s), {ntabs} tabs, {ngroups} tab group(s)\n  -> {path}")
@@ -339,6 +348,155 @@ def cmd_show(args):
                 print(f"  [group: {groups[gid].get('name') or '(unnamed)'}]" if gid in groups else "  [no group]")
                 last = gid
             print(f"    {'*' if t.get('pinned') else ' '} {tab_title(t)[:60]:60}  {tab_url(t)[:80]}")
+
+
+def cmd_delete(args):
+    snaps = snapshots()
+    if not snaps:
+        sys.exit(f"No snapshots in {SAVE_DIR}")
+    refs = args.snapshots
+    if not refs:
+        print_snapshot_list(snaps)
+        ans = input("Delete which? numbers like 1,3 or 2-5 (Enter to cancel): ").strip()
+        if not ans:
+            return print("Nothing deleted.")
+        refs = [ans]
+    known = {os.path.realpath(s): s for s in snaps}
+    targets = []
+    for ref in refs:
+        if re.fullmatch(r"[\d,\s-]+", ref):
+            found = [snaps[i] for i in parse_numbers(ref, len(snaps))]
+        else:
+            p = known.get(os.path.realpath(resolve_snapshot(ref)))
+            if not p:
+                sys.exit(f"'{ref}' is not a snapshot in {SAVE_DIR}")
+            found = [p]
+        targets += [p for p in found if p not in targets]
+    print("To delete:")
+    for p in targets:
+        print(f"  {os.path.basename(p)}")
+    if not args.yes and input(f"Delete {len(targets)} snapshot(s)? This cannot be undone. [y/N]: ").strip().lower() \
+            not in ("y", "yes"):
+        return print("Nothing deleted.")
+    for p in targets:
+        os.remove(p)
+    print(f"Deleted {len(targets)} snapshot(s).")
+
+
+# ---------------------------------------------------------------- compare copies of a window
+def url_set(w):
+    return {u for u in (tab_url(t) for t in w.get("tabs", [])) if u not in BLANK_URLS}
+
+
+def same_window_score(a, b):
+    """How likely two saved windows are the same Firefox window. 0 = different.
+    Tab group ids stay the same across saves, so a shared group is a strong match;
+    otherwise the windows must share at least 30% of their URLs."""
+    ua, ub = url_set(a), url_set(b)
+    j = len(ua & ub) / len(ua | ub) if ua | ub else 0.0
+    if {g["id"] for g in a.get("groups", [])} & {g["id"] for g in b.get("groups", [])}:
+        return 1 + j
+    return j if j >= 0.3 else 0.0
+
+
+def window_lineages(snaps):
+    """Group the windows of all snapshots by the Firefox window they are copies of.
+    Returns lists of (snapshot path, window index, window), oldest first."""
+    lineages = []
+    for path in snaps:
+        try:
+            wins = load_snapshot(path)["windows"]
+        except Exception as e:  # noqa: BLE001
+            print(f"  skipped unreadable {os.path.basename(path)}: {e}")
+            continue
+        pairs = sorted(((same_window_score(w, line[-1][2]), wi, li)
+                        for wi, w in enumerate(wins) for li, line in enumerate(lineages)), reverse=True)
+        used_w, used_l = set(), set()
+        for score, wi, li in pairs:  # best matches first; one window per lineage per snapshot
+            if score > 0 and wi not in used_w and li not in used_l:
+                lineages[li].append((path, wi, wins[wi]))
+                used_w.add(wi)
+                used_l.add(li)
+        lineages += [[(path, wi, w)] for wi, w in enumerate(wins) if wi not in used_w]
+    return lineages
+
+
+def review_lineage(n, total, line):
+    """Show every saved copy of one window and ask which to keep. Returns the index in line, or None."""
+    latest = line[-1][2]
+    keep_urls = url_set(latest)
+    names = ", ".join(f"'{g.get('name') or '(unnamed)'}'" for g in latest.get("groups", []))
+    print(f"\n=== Window {n} of {total}: saved in {len(line)} snapshots" + (f"   groups: {names}" if names else ""))
+    print(f"  {'#':>3}  {'snapshot':42} {'tabs':>5} {'groups':>6}  not in latest")
+    lost = {}  # url -> title; re-inserted on every copy, so the most recently seen tabs come last
+    for k, (path, _, w) in enumerate(line, 1):
+        gone = url_set(w) - keep_urls
+        for t in w.get("tabs", []):
+            if tab_url(t) in gone:
+                lost.pop(tab_url(t), None)
+                lost[tab_url(t)] = tab_title(t)
+        last = "(latest)" if k == len(line) else str(len(gone))
+        print(f"  {k:3}  {os.path.basename(path)[:-5]:42} {len(w.get('tabs', [])):5} "
+              f"{len(w.get('groups', [])):6}  {last}")
+    def show(limit):
+        for u, t in list(reversed(lost.items()))[:limit]:  # most recently seen first
+            print(f"      {t[:50]:50}  {u[:80]}")
+        if len(lost) > limit:
+            print(f"      ... and {len(lost) - limit} more (type 's' to list all)")
+    if lost:
+        print(f"  {len(lost)} tab(s) are only in older copies; they will be gone if you keep only the latest:")
+        show(10)
+    else:
+        print("  The latest copy has every tab of the older copies.")
+    while True:
+        ans = input(f"Keep only the latest copy and remove the {len(line) - 1} older one(s)?\n"
+                    "  [Y]es / [n]o, keep all / number of the copy to keep / [s]how all lost tabs: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            return len(line) - 1
+        if ans in ("n", "no"):
+            return None
+        if ans == "s":
+            show(len(lost))
+        elif ans.isdigit() and 1 <= int(ans) <= len(line):
+            return int(ans) - 1
+        else:
+            print(f"  Type y, n, s or a number 1-{len(line)}.")
+
+
+def cmd_compare(args):
+    snaps = snapshots()
+    lines = [line for line in window_lineages(snaps) if len(line) > 1]
+    if not lines:
+        return print("No window is saved in more than one snapshot.")
+    print(f"Found {len(lines)} window(s) saved in more than one snapshot.")
+    drop = {}  # snapshot path -> indexes of windows to remove
+    for n, line in enumerate(lines, 1):
+        keep = review_lineage(n, len(lines), line)
+        if keep is None:
+            continue
+        for k, (path, wi, _) in enumerate(line):
+            if k != keep:
+                drop.setdefault(path, set()).add(wi)
+    if not drop:
+        return print("\nNothing changed.")
+    print("\nChanges:")
+    plan = []
+    for path in sorted(drop):
+        snap = load_snapshot(path)
+        left = [w for i, w in enumerate(snap["windows"]) if i not in drop[path]]
+        plan.append((path, snap, left))
+        what = "delete the snapshot" if not left else f"{len(left)} window(s) left"
+        print(f"  {os.path.basename(path):45} remove {len(drop[path])} of {len(snap['windows'])} window(s), {what}")
+    if input("Apply these changes? This cannot be undone. [y/N]: ").strip().lower() not in ("y", "yes"):
+        return print("Nothing changed.")
+    for path, snap, left in plan:
+        if left:
+            snap["windows"] = left
+            write_snapshot(path, snap)
+        else:
+            os.remove(path)
+    print(f"Done: {sum(1 for *_, left in plan if not left)} snapshot(s) deleted, "
+          f"{sum(1 for *_, left in plan if left)} trimmed.")
 
 
 OPENABLE = re.compile(r"^(https?|ftp|file|view-source|moz-extension):", re.I)
@@ -474,6 +632,15 @@ def main():
     s = sub.add_parser("show", help="show tabs in a snapshot")
     s.add_argument("snapshot", nargs="?")
     s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("delete", help="delete snapshots")
+    s.add_argument("snapshots", nargs="*", metavar="SNAPSHOT",
+                   help="numbers or ranges from `ffwin list` (e.g. 1-5,8), file names, or 'latest'")
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    s.set_defaults(fn=cmd_delete)
+
+    s = sub.add_parser("compare", help="compare saved copies of each window and keep only the latest")
+    s.set_defaults(fn=cmd_compare)
 
     s = sub.add_parser("restore", help="reopen windows from a snapshot")
     s.add_argument("snapshot", nargs="?")

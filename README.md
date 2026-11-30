@@ -12,7 +12,15 @@ ffwin save [--all | --window N] [--name TEXT]
 ffwin save --from FILE                 # read another session file, e.g. previous.jsonlz4
 ffwin list | show [SNAPSHOT]
 ffwin restore [SNAPSHOT] [--all | --window N] [--mode urls|session]
+ffwin delete [SNAPSHOT ...] [-y]        # numbers or ranges from `ffwin list` (e.g. 1-5,8), or names
+ffwin compare                          # keep only the latest saved copy of each window
 ```
+
+`compare` finds the copies of the same Firefox window across all snapshots (by tab group ids, or by
+shared URLs for windows without groups). For each window it shows every copy, how many of its tabs
+are missing from the latest copy, and which tabs those are. It then asks whether to keep only the
+latest copy (or another one you pick). Older copies are removed from their snapshots, and a snapshot
+with no windows left is deleted. Nothing changes until you confirm the summary at the end.
 
 Restore modes:
 
